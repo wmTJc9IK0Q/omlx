@@ -875,6 +875,8 @@ class GlobalSettingsRequest(BaseModel):
     # Usage history settings
     usage_history: bool | None = None
 
+    save_logs_to_disk: bool | None = None
+
     # HuggingFace settings
     hf_endpoint: str | None = None
     hf_token: str | None = None
@@ -5284,6 +5286,9 @@ def _global_settings_response(global_settings):
             "sample_ratio": global_settings.otel.sample_ratio,
             "capture_content": global_settings.otel.capture_content,
         },
+        "logging": {
+            "save_to_disk": global_settings.logging.save_to_disk,
+        },
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
@@ -6075,6 +6080,9 @@ async def update_global_settings(
             # Disabling flushes to SQLite; keep that off the event loop.
             await asyncio.to_thread(history.set_enabled, request.usage_history)
         runtime_applied.append("usage_history")
+
+    if request.save_logs_to_disk is not None:
+        global_settings.logging.save_to_disk = request.save_logs_to_disk
 
     # Apply HuggingFace settings (Live - immediately applied via env var)
     if request.hf_endpoint is not None:
