@@ -600,6 +600,8 @@ SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
 # `splash serve --max-concurrent-requests` accepts 1-8.
 SPLASH_MAX_CONCURRENT_REQUESTS = 8
+# OTLP exporters oMLX can build.
+OTEL_EXPORTER_PROTOCOLS = frozenset({"http/protobuf", "grpc"})
 
 
 @dataclass
@@ -2160,6 +2162,22 @@ class GlobalSettings:
             errors.append(
                 "splash_max_concurrent_requests must be between 1 and "
                 f"{SPLASH_MAX_CONCURRENT_REQUESTS}"
+            )
+
+        # OpenTelemetry validation
+        ratio = self.otel.sample_ratio
+        if (
+            isinstance(ratio, bool)
+            or not isinstance(ratio, (int, float))
+            or not 0.0 <= ratio <= 1.0
+        ):
+            errors.append(
+                "otel.sample_ratio must be a number between 0.0 and 1.0"
+            )
+        if self.otel.exporter_otlp_protocol not in OTEL_EXPORTER_PROTOCOLS:
+            errors.append(
+                "otel.exporter_otlp_protocol must be one of "
+                f"{sorted(OTEL_EXPORTER_PROTOCOLS)}"
             )
 
         # HuggingFace validation

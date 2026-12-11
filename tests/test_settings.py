@@ -1032,6 +1032,23 @@ class TestOtelSettings:
         assert settings.endpoint_headers == ""
         assert GlobalSettings().otel.exporter_otlp_endpoint == ""
 
+    @pytest.mark.parametrize("ratio", [1.5, -0.1, "high", True])
+    def test_validate_rejects_invalid_sample_ratio(self, ratio):
+        settings = GlobalSettings()
+        settings.otel.sample_ratio = ratio
+        assert (
+            "otel.sample_ratio must be a number between 0.0 and 1.0"
+            in settings.validate()
+        )
+
+    def test_validate_rejects_unknown_exporter_protocol(self):
+        settings = GlobalSettings()
+        settings.otel.exporter_otlp_protocol = "udp"
+        assert (
+            "otel.exporter_otlp_protocol must be one of ['grpc', 'http/protobuf']"
+            in settings.validate()
+        )
+
     def test_save_load_round_trip_keeps_the_base_url(self, tmp_path):
         gs = GlobalSettings(base_path=tmp_path)
         gs.otel.enabled = True

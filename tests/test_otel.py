@@ -691,62 +691,113 @@ def test_model_load_span_is_noop_when_tracing_off(exporter):
     assert exporter.get_finished_spans() == ()
 
 
-@pytest.mark.asyncio
-async def test_wire_capture_skips_bodies_beyond_the_cap(exporter, otel_on):
-    import json
-
+async def _run_wire_capture(request_body, response_messages, path="/v1/chat/completions"):
+    """Drive the OTel + wire-capture stack and return forwarded ASGI types."""
     from omlx.server import (
         _GatedOpenTelemetryMiddleware,
         _InferenceWireCaptureMiddleware,
         _record_route_attrs,
     )
 
-    async def run(request_body, media_type, response_body):
-        async def fake_app(scope, receive, send):
-            message = await receive()
-            assert message["type"] == "http.request"
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [(b"content-type", media_type)],
-                }
-            )
-            await send({"type": "http.response.body", "body": response_body})
+    async def fake_app(scope, receive, send):
+        message = await receive()
+        assert message["type"] == "http.request"
+        for message in response_messages:
+            await send(message)
 
-        stack = _GatedOpenTelemetryMiddleware(
-            _InferenceWireCaptureMiddleware(fake_app),
-            server_request_hook=_record_route_attrs,
-            exclude_spans=["send", "receive"],
-        )
-        request_sent = False
+    stack = _GatedOpenTelemetryMiddleware(
+        _InferenceWireCaptureMiddleware(fake_app),
+        server_request_hook=_record_route_attrs,
+        exclude_spans=["send", "receive"],
+    )
+    forwarded = []
+    request_sent = False
 
-        async def receive():
-            nonlocal request_sent
-            if request_sent:
-                return {"type": "http.disconnect"}
-            request_sent = True
-            return {"type": "http.request", "body": request_body, "more_body": False}
+    async def receive():
+        nonlocal request_sent
+        if request_sent:
+            return {"type": "http.disconnect"}
+        request_sent = True
+        return {"type": "http.request", "body": request_body, "more_body": False}
 
-        async def send(message):
-            return None
+    async def send(message):
+        forwarded.append(message["type"])
 
-        await stack(
+    await stack(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [(b"host", b"localhost")],
+            "client": ("127.0.0.1", 1234),
+            "server": ("localhost", 8000),
+        },
+        receive,
+        send,
+    )
+    return forwarded
+
+
+@pytest.mark.asyncio
+async def test_wire_capture_forwards_every_message_and_parses_split_sse(
+    exporter, otel_on
+):
+    forwarded = await _run_wire_capture(
+        b'{"model":"m","stream":true}',
+        [
             {
-                "type": "http",
-                "http_version": "1.1",
-                "method": "POST",
-                "scheme": "http",
-                "path": "/v1/chat/completions",
-                "raw_path": b"/v1/chat/completions",
-                "query_string": b"",
-                "headers": [(b"host", b"localhost")],
-                "client": ("127.0.0.1", 1234),
-                "server": ("localhost", 8000),
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
             },
-            receive,
-            send,
-        )
+            {
+                "type": "http.response.body",
+                "body": b'data: {"choices":[],"usa',
+                "more_body": True,
+            },
+            {
+                "type": "http.response.body",
+                "body": b'ge":{"prompt_tokens":8,"completion_tokens":4}}\n\n'
+                b"data: [DONE]\n",
+                "more_body": False,
+            },
+        ],
+    )
+    assert forwarded == [
+        "http.response.start",
+        "http.response.body",
+        "http.response.body",
+    ]
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.request.model"] == "m"
+    assert attrs["gen_ai.usage.input_tokens"] == 8
+    assert attrs["gen_ai.usage.output_tokens"] == 4
+
+
+@pytest.mark.asyncio
+async def test_wire_capture_forwards_non_json_bodies(exporter, otel_on):
+    forwarded = await _run_wire_capture(
+        b'{"model":"m"}',
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"audio/wav")],
+            },
+            {"type": "http.response.body", "body": b"RIFF"},
+        ],
+    )
+    assert forwarded == ["http.response.start", "http.response.body"]
+    assert "gen_ai.usage.input_tokens" not in exporter.get_finished_spans()[0].attributes
+
+
+@pytest.mark.asyncio
+async def test_wire_capture_skips_bodies_beyond_the_cap(exporter, otel_on):
+    import json
 
     oversized_request = json.dumps(
         {"model": "gpt-big", "messages": [{"role": "user", "content": "x" * (129 * 1024)}]}
@@ -759,7 +810,18 @@ async def test_wire_capture_skips_bodies_beyond_the_cap(exporter, otel_on):
             "usage": {"prompt_tokens": 10, "completion_tokens": 6},
         }
     ).encode()
-    await run(oversized_request, b"application/json", small_response)
+    forwarded = await _run_wire_capture(
+        oversized_request,
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            },
+            {"type": "http.response.body", "body": small_response},
+        ],
+    )
+    assert forwarded == ["http.response.start", "http.response.body"]
     spans = exporter.get_finished_spans()
     assert [s.name for s in spans] == ["POST /v1/chat/completions"]
     attrs = spans[0].attributes
@@ -774,9 +836,94 @@ async def test_wire_capture_skips_bodies_beyond_the_cap(exporter, otel_on):
         + "data: " + "y" * (129 * 1024) + "\n\n"
         + "data: [DONE]\n\n"
     ).encode()
-    await run(b'{"model":"m","messages":[]}', b"text/event-stream", oversized_stream)
-    spans = exporter.get_finished_spans()
-    assert [s.name for s in spans] == ["POST /v1/chat/completions"]
-    attrs = spans[0].attributes
+    forwarded = await _run_wire_capture(
+        b'{"model":"m","messages":[]}',
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            },
+            {"type": "http.response.body", "body": oversized_stream},
+        ],
+    )
+    assert forwarded == ["http.response.start", "http.response.body"]
+    attrs = exporter.get_finished_spans()[0].attributes
     assert "gen_ai.usage.input_tokens" not in attrs
     assert "gen_ai.usage.output_tokens" not in attrs
+
+    exporter.clear()
+    oversized_json = json.dumps(
+        {
+            "id": "chatcmpl-big",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 6},
+            "padding": "x" * (129 * 1024),
+        }
+    ).encode()
+    forwarded = await _run_wire_capture(
+        b'{"model":"m"}',
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            },
+            {"type": "http.response.body", "body": oversized_json},
+        ],
+    )
+    assert forwarded == ["http.response.start", "http.response.body"]
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert "gen_ai.usage.input_tokens" not in attrs
+
+
+@pytest.mark.asyncio
+async def test_otel_enabled_inference_route_returns_the_response(exporter, otel_on):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omlx.server import (
+        _GatedOpenTelemetryMiddleware,
+        _InferenceWireCaptureMiddleware,
+        _record_route_attrs,
+    )
+
+    app = FastAPI(telemetry={"tracing": False, "metrics": False, "logs": False})
+
+    @app.post("/v1/chat/completions")
+    async def chat(payload: dict):
+        return {
+            "id": "chatcmpl-1",
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+        }
+
+    stack = _GatedOpenTelemetryMiddleware(
+        _InferenceWireCaptureMiddleware(app),
+        server_request_hook=_record_route_attrs,
+        exclude_spans=["send", "receive"],
+    )
+    with TestClient(stack) as client:
+        response = client.post("/v1/chat/completions", json={"model": "m"})
+    assert response.status_code == 200
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.request.model"] == "m"
+    assert attrs["gen_ai.usage.input_tokens"] == 1
+    assert attrs["gen_ai.usage.output_tokens"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/api/status", "/v1/messages/count_tokens"])
+async def test_gated_middleware_skips_non_inference_routes(exporter, otel_on, path):
+    forwarded = await _run_wire_capture(
+        b'{"model":"m"}',
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            },
+            {"type": "http.response.body", "body": b"{}"},
+        ],
+        path=path,
+    )
+    assert forwarded == ["http.response.start", "http.response.body"]
+    assert exporter.get_finished_spans() == ()

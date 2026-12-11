@@ -1551,14 +1551,12 @@ def _record_route_attrs(span: Span, scope: dict) -> None:
 class _InferenceWireCaptureMiddleware:
     """Mirror the wire request/response of an inference route onto its SERVER span.
 
-    Request bodies are collected from ``receive`` without consuming them;
-    response bodies are sniffed from ``send``: a JSON body is parsed whole, an
-    SSE body line by line, so a streamed turn costs only the bytes of its
-    ``data:`` frames. All of it is recorded before the message is forwarded:
-    the OTel middleware ends the SERVER span on the last body frame, and an
-    attribute set after that is dropped. Each side is capped, and a body past
-    the cap is not recorded; the engine-layer spans carry its usage either
-    way.
+    Request bodies are collected from ``receive`` without consuming them.
+    Response bodies are sniffed from ``send``: JSON is parsed whole, and SSE
+    frames are parsed from the buffered body at the last send. Each side is
+    capped, and a body past the cap is not recorded; the engine-layer spans
+    carry its usage either way. Attributes are written before the message is
+    forwarded.
     """
 
     _CAP = 128 * 1024
@@ -1620,7 +1618,7 @@ class _InferenceWireCaptureMiddleware:
                         payload = _json_object(response_body)
                         if payload is not None:
                             record_genai_usage_payload(span, payload)
-                await send(message)
+            await send(message)
 
         await self.app(scope, captured_receive, captured_send)
 
