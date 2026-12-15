@@ -32,6 +32,8 @@ from mlx.utils import tree_flatten, tree_unflatten
 from .lora_deltas import (
     ExpertDelta,
     ProjDelta,
+    expert_delta,
+    proj_delta,
     set_expert_delta,
     set_proj_delta,
 )
@@ -448,6 +450,13 @@ def _release_fold(layer: nn.Module, name: str) -> None:
         object.__setattr__(moe, "_trellis_block", None)
 
 
+def _delta_shapes(delta: ExpertDelta) -> tuple:
+    return tuple(
+        None if array is None else array.shape
+        for array in (delta.a_gu, delta.b_gu, delta.a_dn, delta.b_dn)
+    )
+
+
 def _expert_delta(
     layer: nn.Module, moe_name: str, terms: dict[str, tuple]
 ) -> tuple[nn.Module, ExpertDelta]:
@@ -727,3 +736,81 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         ]
     )
     return len(plan) + len(sidecars) + len(expert_deltas) + len(binds)
+
+
+def switch_adapter(model: nn.Module, path: str | Path) -> int:
+    """Rebind an adapter onto the wrappers and holders the model already carries.
+
+    Only an adapter with the same targets and shapes as the installed one can
+    switch; anything else raises, and the caller reloads the model.
+    """
+    path = Path(path).expanduser()
+    spec = _read_spec(path)
+    weights = mx.load(str(spec.weights))
+    pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
+    layers = _decoder_layers(model)
+    signature = fingerprint(path)
+    replaced = 0
+    experts: dict[tuple[int, str], dict[str, tuple]] = {}
+
+    for module_path, pair in pairs.items():
+        index, name = _location(module_path)
+        if index is not None and index >= len(layers):
+            raise AdapterError(
+                f"the adapter targets layer {index}; the model has {len(layers)}"
+            )
+        stack = _STACK.match(name) if index is not None else None
+        if stack is not None and weights[pair["a"][0]].ndim == 3:
+            term = experts.setdefault((index, stack.group("moe")), {})
+            term[stack.group("projection")] = (
+                weights[pair["a"][0]],
+                weights[pair["b"][0]],
+                _scale_for(spec, module_path, weights[pair["a"][0]].shape[-2]),
+                module_path,
+            )
+            continue
+        if name.startswith("self_attn."):
+            raise AdapterError("switching an attention sidecar needs a reload")
+        parent = _language_model(model) if index is None else layers[index]
+        target, module = _resolve(parent, name)
+        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
+        if spec.format == "peft":
+            b = b.T
+        else:
+            a = a.T
+        scale = _scale_for(spec, module_path, a.shape[0])
+        bound = proj_delta(module)
+        if isinstance(module, LoRALinear):
+            if module.lora_a.shape != a.shape or module.lora_b.shape != b.shape:
+                raise AdapterError(f"{target} changed shape; reload the model")
+            dtype = module.lora_a.dtype
+            module.lora_a = mx.contiguous(a.astype(dtype))
+            module.lora_b = mx.contiguous((b * scale).astype(dtype))
+            object.__setattr__(module, "_omlx_lora_signature", signature)
+        elif bound is not None:
+            dtype = bound.a.dtype
+            fit = mx.contiguous(a.astype(dtype))
+            out = mx.contiguous(b.T.astype(dtype))
+            if bound.a.shape != fit.shape or bound.b.shape != out.shape:
+                raise AdapterError(f"{target} changed shape; reload the model")
+            set_proj_delta(
+                module, ProjDelta(scale=scale, a=fit, b=out), signature
+            )
+            _release_fold(parent, target)
+        else:
+            raise AdapterError(f"{target} has no adapter to switch")
+        replaced += 1
+
+    for (index, moe_name), terms in experts.items():
+        moe, delta = _expert_delta(layers[index], moe_name, terms)
+        current = expert_delta(moe)
+        if current is None:
+            raise AdapterError(f"{moe_name} has no expert delta to switch")
+        if _delta_shapes(current) != _delta_shapes(delta):
+            raise AdapterError(f"{moe_name} changed shape; reload the model")
+        set_expert_delta(moe, delta, signature)
+        replaced += 1
+    if not replaced:
+        raise AdapterError("the adapter targets nothing the model carries")
+    mx.eval([weights[key] for key in weights])
+    return replaced

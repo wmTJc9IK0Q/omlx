@@ -430,3 +430,98 @@ def test_v41_packed_expert_adapter_attaches_a_delta(tmp_path):
     info = adapter_info(adapter)
     assert info is not None and info.problem is None
     assert 32 in info.dims
+
+
+def _v41_expert_adapter(folder, seed, experts=4, dim=32, inter=32):
+    from pathlib import Path
+
+    folder = Path(folder)
+    folder.mkdir()
+    mx.random.seed(seed)
+    tensors = {}
+
+    def put(name, a, b):
+        key = f"base_model.model.language_model.layers.0.{name}"
+        tensors[f"{key}.lora_A.weight"] = a
+        tensors[f"{key}.lora_B.weight"] = b
+
+    put("ffn.experts.w1", mx.random.normal((1, 1, dim)), mx.random.normal((experts, inter, 1)))
+    put("ffn.experts.w3", mx.random.normal((1, 1, dim)), mx.random.normal((experts, inter, 1)))
+    put("ffn.experts.w2", mx.random.normal((experts, 1, inter)), mx.random.normal((1, dim, 1)))
+    put("ffn.shared_experts.down_proj", mx.random.normal((1, inter)), mx.random.normal((dim, 1)))
+    put("attn.wo_b", mx.random.normal((1, dim)), mx.random.normal((dim, 1)))
+    (folder / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 1, "lora_alpha": 1})
+    )
+    mx.save_safetensors(str(folder / "adapter_model.safetensors"), tensors)
+    return folder
+
+
+def test_v41_adapter_switch_rebinds_without_a_reload(tmp_path):
+    from omlx.lora_adapters import switch_adapter
+    from omlx.patches.deepseek_v41.loading import load as load_v41
+    from tests.test_deepseek_v41 import write_checkpoint
+
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    model, _ = load_v41(source)
+    fresh, _ = load_v41(source)
+    tokens = mx.array([[3, 4, 5, 6]])
+    first = _v41_expert_adapter(tmp_path / "first", seed=4)
+    second = _v41_expert_adapter(tmp_path / "second", seed=5)
+    apply_adapter(model, first)
+    apply_adapter(fresh, second)
+    assert switch_adapter(model, second) == 3
+    got = model.language_model(tokens, cache=model.language_model.make_cache())[0]
+    want = fresh.language_model(tokens, cache=fresh.language_model.make_cache())[0]
+    mx.eval(got, want)
+    assert mx.abs(got - want).max() < 1e-6
+
+
+def test_proj_delta_is_the_rank_one_outer_product():
+    import numpy as np
+
+    from omlx.lora_deltas import ProjDelta
+
+    mx.random.seed(6)
+    a = mx.random.normal((2, 8)) * 0.3
+    b = mx.random.normal((5, 2)) * 0.3
+    x = mx.random.normal((3, 8))
+    got = ProjDelta(scale=0.7, a=a, b=b)(x)
+    want = 0.7 * (np.asarray(x) @ np.asarray(a).T) @ np.asarray(b).T
+    assert np.allclose(np.asarray(got), want, atol=1e-5)
+    assert got.shape == (3, 5)
+
+
+def test_v41_bound_deltas_equal_the_wrapped_projection(tmp_path):
+    """A bound oQh-style delta must compute what the wrapper computes."""
+    from mlx.utils import tree_unflatten
+
+    from omlx.lora_adapters import LoRALinear
+    from omlx.lora_deltas import ProjDelta, set_proj_delta
+    from omlx.patches.deepseek_v41.loading import load as load_v41
+    from tests.test_deepseek_v41 import write_checkpoint
+
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    bound, _ = load_v41(source)
+    wrapped, _ = load_v41(source)
+    mx.random.seed(9)
+    targets = {
+        "attn.wo_b": (2, 32, 32),
+        "ffn.shared_experts.w2": (2, 32, 32),
+    }
+    for name, (rank, ind, out) in targets.items():
+        a = mx.random.normal((rank, ind)) * 0.2
+        b = mx.random.normal((out, rank)) * 0.2
+        layer = bound.language_model.layers[0]
+        module = dict(layer.named_modules())[name]
+        set_proj_delta(module, ProjDelta(scale=1.0, a=a, b=b))
+        parent = wrapped.language_model.layers[0]
+        base = dict(parent.named_modules())[name]
+        parent.update_modules(
+            tree_unflatten([(name, LoRALinear(base, a, b.T))])
+        )
+    tokens = mx.array([[3, 4, 5, 6]])
+    got = bound.language_model(tokens, cache=bound.language_model.make_cache())[0]
+    want = wrapped.language_model(tokens, cache=wrapped.language_model.make_cache())[0]
+    mx.eval(got, want)
+    assert mx.abs(got - want).max() < 1e-6
