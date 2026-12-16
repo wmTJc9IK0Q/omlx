@@ -17,7 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import AdapterError, apply_adapter, switch_adapter
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
@@ -847,6 +847,12 @@ class BatchedEngine(BaseEngine):
 
         self._loaded = True
         logger.info(f"BatchedEngine loaded: {self._model_name}")
+
+    def switch_lora(self, path: str | None) -> int:
+        """Rebind the loaded adapter in place; raises AdapterError to force a reload."""
+        if not path:
+            raise AdapterError("removing a LoRA adapter needs a reload")
+        return switch_adapter(self._model, path)
 
     def _dflash_host(self) -> Any:
         return getattr(self._model, "language_model", self._model)

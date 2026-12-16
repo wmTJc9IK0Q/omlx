@@ -3439,6 +3439,25 @@ class EnginePool:
             unloaded.append(victim)
         return unloaded
 
+    def switch_engine_lora(self, model_id: str, path: str) -> int:
+        """Rebind the loaded adapter and drop the caches keyed to the old one.
+
+        The numerics revision is read from the model's adapter tags, so the SSD
+        manager only learns the new one through a signature refresh; the
+        in-memory blocks are not keyed by it at all and are cleared outright.
+        """
+        entry = self._entries[model_id]
+        count = entry.engine.switch_lora(path)
+        scheduler = self._resolve_scheduler_from_engine(entry.engine)
+        if scheduler is not None:
+            refresh = getattr(scheduler, "refresh_ssd_layer_signature", None)
+            if callable(refresh):
+                refresh()
+            cache = getattr(scheduler, "block_aware_cache", None)
+            if cache is not None:
+                cache.clear()
+        return count
+
     @staticmethod
     def _resolve_scheduler_from_engine(engine: object) -> object | None:
         scheduler = getattr(engine, "scheduler", None)

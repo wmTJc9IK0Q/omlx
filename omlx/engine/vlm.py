@@ -51,7 +51,7 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import AdapterError, apply_adapter, switch_adapter
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -3083,6 +3083,12 @@ class VLMBatchedEngine(BaseEngine):
     def vlm_model(self) -> Any | None:
         """The loaded mlx-vlm model (target for external drafters)."""
         return self._vlm_model
+
+    def switch_lora(self, path: str | None) -> int:
+        """Rebind the loaded adapter in place; raises AdapterError to force a reload."""
+        if not path:
+            raise AdapterError("removing a LoRA adapter needs a reload")
+        return switch_adapter(self._vlm_model, path)
 
     def prepare_dflash_target(self) -> Any:
         """Return the model a DFlash drafter binds to, ready for captures.

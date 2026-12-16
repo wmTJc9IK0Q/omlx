@@ -73,7 +73,12 @@ from ..exceptions import (
     ModelUnavailableError,
 )
 from ..logging_config import console_log_level, is_console_handler
-from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
+from ..lora_adapters import (
+    AdapterError,
+    adapter_info,
+    compatibility_problem,
+    is_adapter_dir,
+)
 from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
@@ -3866,6 +3871,16 @@ async def update_model_settings(
         else:
             prepare_prefill_helper(entry, current_settings)
 
+    # An adapter with the installed targets and shapes rebinds in place; the
+    # rest of the load-time signature is what decides a reload.
+    switched_adapter = False
+    if "lora_adapter" in touched and entry.engine is not None:
+        try:
+            engine_pool.switch_engine_lora(model_id, current_settings.lora_adapter)
+            switched_adapter = True
+        except (AdapterError, AttributeError):
+            switched_adapter = False
+
     # A failed load is cached to prevent clients from retrying the same broken
     # configuration on every request. Clear that cache only when the effective
     # load-time configuration changed so the next request can try the new
@@ -3873,9 +3888,22 @@ async def update_model_settings(
     current_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
     )
+
+    def _without_adapter(signature):
+        if signature is None:
+            return None
+        return tuple(pair for pair in signature if pair[0] != "lora_adapter")
+
+    signature_changed = (
+        _without_adapter(prev_load_signature) != _without_adapter(current_load_signature)
+        if switched_adapter
+        else prev_load_signature != current_load_signature
+    )
+    if switched_adapter:
+        entry.runtime_settings_signature = current_load_signature
+        logger.info(f"Switched the LoRA adapter of {model_id} without a reload.")
     if entry.load_failed and (
-        prev_engine_type != entry.engine_type
-        or prev_load_signature != current_load_signature
+        prev_engine_type != entry.engine_type or signature_changed
     ):
         engine_pool._clear_load_failure(entry)
         logger.info(
@@ -3890,7 +3918,7 @@ async def update_model_settings(
         # Runtime-signature fields are engine-construction settings. This
         # catches Qwen ANE controls (and future signature additions) without
         # requiring a second hand-maintained field list here.
-        or prev_load_signature != current_load_signature
+        or signature_changed
         # Only an unload releases a SpecPrefill draft that is no longer used.
         or (
             prev_specprefill_draft

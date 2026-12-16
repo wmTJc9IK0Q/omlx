@@ -1300,3 +1300,45 @@ def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
         )
         is not None
     )
+
+
+@pytest.mark.asyncio
+async def test_lora_switch_rebinds_without_a_reload(tmp_path):
+    """An adapter with the installed targets swaps in place; a misfit reloads."""
+    from omlx.lora_adapters import AdapterError
+
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 1, "hidden_size": 2})
+    )
+    adapter = _write_lora_adapter(tmp_path / "adapter")
+    entry.engine = _idle_engine()
+    entry.engine.switch_lora = MagicMock(return_value=1)
+    entry.engine.scheduler = MagicMock()
+    entry.engine.scheduler.has_requests.return_value = False
+    for attr in ("running", "waiting", "prefilling", "requests"):
+        setattr(entry.engine.scheduler, attr, 0)
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    settings = ModelSettings()
+    request = admin_routes.ModelSettingsRequest(lora_adapter=str(adapter))
+
+    result = await _update_settings(pool, settings, request)
+
+    entry.engine.switch_lora.assert_called_once_with(str(adapter))
+    # The numerics revision and the in-memory blocks are keyed to the old adapter.
+    entry.engine.scheduler.refresh_ssd_layer_signature.assert_called_once_with()
+    entry.engine.scheduler.block_aware_cache.clear.assert_called_once_with()
+    assert result["requires_reload"] is False
+    pool._unload_engine.assert_not_awaited()
+    assert entry.runtime_settings_signature is not None
+
+    settings.lora_adapter = ""
+    entry.engine.switch_lora = MagicMock(
+        side_effect=AdapterError("targets differ from the installed adapter")
+    )
+    result = await _update_settings(pool, settings, request)
+
+    assert result["requires_reload"] is True
+    pool._unload_engine.assert_awaited_once_with("ling")
