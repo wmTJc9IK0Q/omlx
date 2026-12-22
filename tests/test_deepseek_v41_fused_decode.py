@@ -9,6 +9,7 @@ projections the affine layouts of oQ2-oQ3 exports instead, and build(fmt="oqh") 
 oQh routed experts.
 """
 
+import json
 import zlib
 from dataclasses import replace
 from functools import lru_cache
@@ -22,6 +23,8 @@ from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
+from omlx.lora_adapters import apply_adapter
+from omlx.lora_deltas import ProjDelta, set_proj_delta
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
@@ -698,13 +701,40 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(2, 0, 2, "mxfp", id="filling-window-2-0-mxfp"),
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
         pytest.param(6, 3, 11, "trellis", id="full-window-6-3-trellis"),
+        pytest.param(3, 2, 11, "trellis_wo_b_lora", id="trellis_wo_b_lora"),
     ],
 )
-def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
+def test_verify_block_matches_token_by_token_decode(
+    monkeypatch, tmp_path, rows, accepted, prompt_length, fmt
+):
     """An MTP verify block through the fused kernels gives every token bit for bit the
     logits of decoding it alone, and after a partial rollback the cache continues exactly
     like one that decoded only the accepted tokens."""
-    model = verify_exact(build(fmt=fmt, vocab_size=4096))   # the vocab head kernel (per-row exact) needs >= 4096 rows
+    model = verify_exact(build(fmt=fmt.removesuffix("_wo_b_lora"), vocab_size=4096))
+    if fmt == "trellis_wo_b_lora":
+        sample = mx.array([[3]])
+        before = model(sample, cache=model.make_cache())
+        att = model.layers[0].attn
+        key = "base_model.model.layers.0.attn.wo_b"
+        rng = np.random.default_rng(13)
+        (tmp_path / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 8})
+        )
+        mx.save_safetensors(
+            str(tmp_path / "adapter_model.safetensors"),
+            {
+                f"{key}.lora_A.weight": mx.array(
+                    rng.normal(0, 0.05, (8, att.wo_b.input_dims)), dtype=mx.float32
+                ),
+                f"{key}.lora_B.weight": mx.array(
+                    rng.normal(0, 0.05, (att.wo_b.output_dims, 8)), dtype=mx.float32
+                ),
+            },
+        )
+        assert apply_adapter(model, tmp_path) == 1
+        assert model._stages_decode_fused()
+        after = model(sample, cache=model.make_cache())
+        assert not mx.array_equal(before, after).item()
     calls = []
     real = decode_fused.decode_block_verify
 
@@ -1583,6 +1613,27 @@ def test_trellis_projection_rows_match_one_token_decode(code, k):
     assert _rel(rows, x.astype(mx.float32) @ mx.array(dense.astype(np.float32)).T) < 0.01
     for m in (*range(2, 17), 20):
         assert mx.array_equal(decode_fused._trellis_proj(proj, x[:m], True), rows[:m]).item(), m
+
+
+def test_trellis_proj_adds_bound_delta_on_every_path():
+    """A bound delta is added after either branch of _trellis_proj. The nax
+    short-circuit never goes through the projection call, so a delta hooked
+    only into the call path gives wrong numbers on exact rows, not slow ones."""
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    tensors, _ = _trellis_matrix(np.random.default_rng(11), "t6", 256, 1280)
+    proj = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((4, 1280)).astype(mx.bfloat16)
+    base = decode_fused._trellis_proj(proj, x, True)
+    plain = decode_fused._trellis_proj(proj, x, False)
+    delta = ProjDelta(
+        0.5,
+        mx.random.normal((8, 1280)).astype(mx.bfloat16),
+        mx.random.normal((256, 8)).astype(mx.bfloat16),
+    )
+    set_proj_delta(proj, delta, "sig")
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, True), base + delta(x))
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, False), plain + delta(x))
 
 
 def test_trellis_nax_verify_exact_and_woa_bf16():
