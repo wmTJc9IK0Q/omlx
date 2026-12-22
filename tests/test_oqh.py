@@ -3106,9 +3106,8 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(v41_oqh_adapter_checkpo
             b_dn=mx.random.normal((hidden, rank)) / rank**0.5,
         )
         shared = ProjDelta(
-            scale=0.9,
             a=mx.random.normal((rank, inter)) / inter**0.5,
-            b=mx.random.normal((hidden, rank)) / rank**0.5,
+            b=mx.random.normal((hidden, rank)) / rank**0.5 * 0.9,
         )
         set_expert_delta(ffn, routed)
         warm = ffn.trellis_block()

@@ -785,7 +785,12 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             base, "_omlx_proj_delta_reader", False
         ):
             set_proj_delta(
-                base, ProjDelta(scale, a, mx.contiguous(b.T.astype(a.dtype))), signature
+                base,
+                ProjDelta(
+                    mx.contiguous(a.astype(mx.float32)),
+                    mx.contiguous(b.T.astype(mx.float32) * scale),
+                ),
+                signature,
             )
             continue
         b = mx.contiguous((b * scale).astype(a.dtype))

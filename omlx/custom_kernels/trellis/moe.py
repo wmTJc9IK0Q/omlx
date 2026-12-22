@@ -1623,8 +1623,8 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
             self.dsh = True
             self.sdr = a.shape[0]
             # The shared slot sees the same unrotated rows as the routed down
-            # delta, so the scale lives on a.
-            self.a_sh = mx.contiguous(a.astype(mx.float32) * shared_delta.scale)
+            # delta; the LoRA scale is folded into b at adapter construction.
+            self.a_sh = mx.contiguous(a.astype(mx.float32))
             self.b_sh = mx.contiguous(b.astype(mx.float32))
         if shared_gu_delta is not None and self.has_sh:
             a, b = shared_gu_delta.a, shared_gu_delta.b
@@ -1641,9 +1641,9 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
                 )
             self.dgu_sh = True
             self.sdr_gu = a.shape[0] // 2
-            # The gate/up dot projects the unrotated input rows, so the scale
-            # lives on a, exactly like the shared down delta.
-            self.a_shgu = mx.contiguous((a * shared_gu_delta.scale).astype(mx.float32))
+            # The gate/up dot projects the unrotated input rows; the LoRA scale
+            # is folded into b at adapter construction, like the shared down.
+            self.a_shgu = mx.contiguous(a.astype(mx.float32))
             self.b_shgu = mx.contiguous(b.astype(mx.float32))
         self.dgu_per_expert = self.dgu and self.a_gu.ndim == 4
         dn_rank = self.drank if self.ddn else 0

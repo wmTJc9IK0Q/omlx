@@ -133,17 +133,20 @@ def set_expert_delta(
 
 @dataclass(frozen=True)
 class ProjDelta:
-    """A low-rank term on one projection that has to stay quantized."""
+    """A low-rank term on one projection that has to stay quantized.
 
-    scale: float
-    a: mx.array  # [rank, in]
-    b: mx.array  # [out, rank]
+    ``a``/``b`` are stored fp32 with the LoRA scale folded into ``b`` at
+    construction, so a call is just the two matmuls — no per-call casts.
+    """
+
+    a: mx.array  # [rank, in], fp32
+    b: mx.array  # [out, rank], fp32, scale folded in
 
     def __call__(self, x: mx.array) -> mx.array:
         lead = x.shape[:-1]
         flat = x.reshape(-1, x.shape[-1]).astype(mx.float32)
-        s = mx.einsum("ni,ri->nr", flat, self.a.astype(mx.float32))
-        out = mx.einsum("nr,or->no", s * self.scale, self.b.astype(mx.float32))
+        s = mx.einsum("ni,ri->nr", flat, self.a)
+        out = mx.einsum("nr,or->no", s, self.b)
         return out.astype(x.dtype).reshape(*lead, out.shape[-1])
 
 
