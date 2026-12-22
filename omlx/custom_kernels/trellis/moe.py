@@ -386,6 +386,31 @@ GU_DELTA_ADD = r"""
 
 _GU_DELTA_WEIGHT = _GU_WEIGHTED + "\n" + GU_DELTA_ADD
 
+# Shared-expert gate/up delta: same shape as the routed term, but it lands on
+# the shared slot (sh) and its b is the fused [2*inter, 2*rank] block-diagonal
+# matrix, so the gate/up half offset replaces the per-expert indexing. The GU
+# stage carries no wgt, so the term flows through swiglu/down and the shared
+# gate downstream ungated, exactly like the routed term.
+GU_SHDELTA_ADD = r"""
+    if (split == 0 && sh) {
+        constexpr int DH = N >> 1;
+        const size_t dots = size_t(row) * (2 * SDRGU);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int dc0 = row0 + q;
+            const bool up = dc0 >= DH;
+            const size_t off = up ? SDRGU : 0;
+            const size_t db = size_t(dc0) * (2 * SDRGU) + off;
+            const size_t ds = dots + off;
+            float d = 0.0f;
+            #pragma unroll 4
+            for (int m = 0; m < SDRGU; ++m)
+                d += dgs_sh[ds + m] * float(b_shgu[db + m]);
+            z[q] += d;
+        }
+    }
+"""
+
 _GEMM_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = (((sb >> q) & 1u) ? -z[q] : z[q]) * wgt;"
 
 DN_DELTA_SCRATCH = Template("""\
@@ -482,6 +507,31 @@ GEMM_SHDELTA_ADD = r"""
                     for (int m = 0; m < SDR; ++m)
                         d += dot_s[sd + m]
                              * bsh[size_t(y_col + 4 * slid + q) * SDR + m];
+                    z[q] += d;
+                }
+            }
+        }
+"""
+
+# Shared-expert gate/up delta for prefill, mirroring the routed GU term's
+# placement (before the weight re-multiply) but on the shared slot only.
+GEMM_SHGUDELTA_ADD = r"""
+        if (DN == 0 && HAS_SHGUDELTA) {
+            const int gpair = int(order[p]);
+            const int gdtok = gpair / TOPK1, gdslot = gpair % TOPK1;
+            if (HAS_SH && gdslot == TOPK1 - 1) {
+                constexpr int DH = N >> 1;
+                const size_t ds = size_t(gdtok) * (2 * SDRGU);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int dc0 = y_col + 4 * slid + q;
+                    const bool up = dc0 >= DH;
+                    const size_t off = up ? SDRGU : 0;
+                    const size_t db = size_t(dc0) * (2 * SDRGU) + off;
+                    float d = 0.0f;
+                    #pragma unroll 4
+                    for (int m = 0; m < SDRGU; ++m)
+                        d += dgs_sh[ds + off + m] * float(b_shgu[db + m]);
                     z[q] += d;
                 }
             }
@@ -1034,7 +1084,14 @@ def _down_delta_add(shared: bool, dn_dot: bool) -> str:
 
 
 def _decode_body(
-    mode: str, mixed: bool, small: bool, dgu=False, ddn=False, dsh=False, dn_dot=False
+    mode: str,
+    mixed: bool,
+    small: bool,
+    dgu=False,
+    ddn=False,
+    dsh=False,
+    dn_dot=False,
+    dgu_sh=False,
 ) -> str:
     gu = mode.startswith("gu")
     select = SELECT.replace("ISP_XP", GU_ISP if gu else DN_ISP)
@@ -1107,8 +1164,13 @@ def _decode_body(
         "dn_sum": DN_SUM_TAIL,
     }[mode]
     if gu:
-        if dgu:
-            tail = tail.replace(_GU_WEIGHTED, _GU_DELTA_WEIGHT, 1)
+        if dgu or dgu_sh:
+            gu_tail = _GU_WEIGHTED
+            if dgu_sh:
+                gu_tail += "\n" + GU_SHDELTA_ADD
+            if dgu:
+                gu_tail += "\n" + GU_DELTA_ADD
+            tail = tail.replace(_GU_WEIGHTED, gu_tail, 1)
     elif ddn or dsh:
         weighted = [_DN_WEIGHTED.replace(" * wgt;", ";")]
         if ddn:
@@ -1149,7 +1211,13 @@ def _renamed(source: str, name: str) -> str:
 
 @cache
 def _gemm_kernel(
-    code: str, shared_code: str, nax: bool, dgu=False, ddn=False, dsh=False
+    code: str,
+    shared_code: str,
+    nax: bool,
+    dgu=False,
+    ddn=False,
+    dsh=False,
+    dgu_sh=False,
 ):
     stride, halves = (72, False) if nax else (40, True)
     header = (
@@ -1158,10 +1226,12 @@ def _gemm_kernel(
         + codes.group_to_threadgroup(code, stride, halves)
     )
     source = GEMM_NAX if nax else GEMM_SIMD
-    if dgu or ddn or dsh:
+    if dgu or ddn or dsh or dgu_sh:
         weighted = [_GEMM_WEIGHTED.replace(" * wgt;", ";")]
         if dgu or ddn:
             weighted.append(GEMM_DELTA_ADD)
+        if dgu_sh:
+            weighted.append(GEMM_SHGUDELTA_ADD)
         weighted.append("for (int q = 0; q < 4; ++q) z[q] *= wgt;")
         if dsh:
             weighted.append(GEMM_SHDELTA_ADD)
@@ -1186,11 +1256,14 @@ def _gemm_kernel(
         "scores",
         "sgl",
     ]
-    if dgu or ddn or dsh:
+    if dgu or ddn or dsh or dgu_sh:
         inputs += ["dgs", "b_gu", "dot", "bdn", "dot_s", "bsh"]
+    if dgu_sh:
+        inputs += ["dgs_sh", "b_shgu"]
     return mx.fast.metal_kernel(
         name=f"omlx_trellis_moe_gemm_{'nax' if nax else 'simd'}_{code}_{shared_code}"
-        f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}{'_sh' if dsh else ''}",
+        f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}{'_sh' if dsh else ''}"
+        f"{'_shgu' if dgu_sh else ''}",
         input_names=inputs,
         output_names=["y"],
         header=header,
@@ -1230,10 +1303,13 @@ fused_act=False,
     ddn=False,
     dsh=False,
     dn_dot=False,
+    dgu_sh=False,
 ):
     mixed = shared_code != code
     body = (
-        _gate_up_reads(_decode_body(mode, mixed, small, dgu, ddn, dsh, dn_dot), activation)
+        _gate_up_reads(
+            _decode_body(mode, mixed, small, dgu, ddn, dsh, dn_dot, dgu_sh), activation
+        )
         .replace("CENTRE_S", codes.centre_literal(shared_code))
         .replace("CENTRE", codes.centre_literal(code))
     )
@@ -1279,8 +1355,13 @@ fused_act=False,
         inputs += ["dot" if dn_dot else "a_dn", "bdn"]
     if dsh:
         inputs += ["dot_s" if dn_dot else "a_sh", "bsh"]
+    if dgu_sh:
+        inputs += ["dgs_sh", "b_shgu"]
     tag = "_".join(str(v).replace(".", "p") for v in activation)
-    flags = f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}{'_sh' if dsh else ''}"
+    flags = (
+        f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}{'_sh' if dsh else ''}"
+        f"{'_shgu' if dgu_sh else ''}"
+    )
     if dn_dot:
         flags += "_dot"
     return live_rows.kernel(
@@ -1410,6 +1491,7 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
         activation: tuple = ("silu",),
         delta: ExpertDelta | None = None,
         shared_delta: ProjDelta | None = None,
+        shared_gu_delta: ProjDelta | None = None,
     ):
         n_experts = gate_up.words.shape[0]
         if hidden % 128 or inter % 128:
@@ -1480,8 +1562,11 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
         self.isd_dn = mx.concatenate(isd_dn)
         self.delta = delta
         self.shared_delta = shared_delta
+        self.shared_gu_delta = shared_gu_delta
         self.dgu = self.ddn = self.dsh = False
+        self.dgu_sh = False
         self.a_gu = self.b_gu = None
+        self.a_shgu = self.b_shgu = None
         self.a_dn = self.b_dn = None
         self.a_sh = self.b_sh = None
         self.dan_shared = False
@@ -1541,10 +1626,29 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
             # delta, so the scale lives on a.
             self.a_sh = mx.contiguous(a.astype(mx.float32) * shared_delta.scale)
             self.b_sh = mx.contiguous(b.astype(mx.float32))
+        if shared_gu_delta is not None and self.has_sh:
+            a, b = shared_gu_delta.a, shared_gu_delta.b
+            if (
+                a.ndim != 2
+                or a.shape[1] != hidden
+                or b.shape != (2 * inter, a.shape[0])
+                or a.shape[0] % 2
+            ):
+                raise ValueError(
+                    f"trellis MoE shared gate/up delta needs a [even rank, {hidden}] "
+                    f"and b [{2 * inter}, rank], got {tuple(a.shape)} and "
+                    f"{tuple(b.shape)}"
+                )
+            self.dgu_sh = True
+            self.sdr_gu = a.shape[0] // 2
+            # The gate/up dot projects the unrotated input rows, so the scale
+            # lives on a, exactly like the shared down delta.
+            self.a_shgu = mx.contiguous((a * shared_gu_delta.scale).astype(mx.float32))
+            self.b_shgu = mx.contiguous(b.astype(mx.float32))
         self.dgu_per_expert = self.dgu and self.a_gu.ndim == 4
         dn_rank = self.drank if self.ddn else 0
         self.dn_dot = max(dn_rank, self.sdr) > _INLINE_DOWN_RANK
-        if self.dgu or self.ddn or self.dsh:
+        if self.dgu or self.ddn or self.dsh or self.dgu_sh:
             self._dot_stub = mx.zeros((1,), dtype=mx.float32)
 
         self.nax = is_nax_available()
@@ -1586,6 +1690,8 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
             names += ("a_dn", "b_dn")
         if self.dsh:
             names += ("a_sh", "b_sh")
+        if self.dgu_sh:
+            names += ("a_shgu", "b_shgu")
         for name in names:
             setattr(self, name, mx.contiguous(getattr(self, name)))
         mx.eval(
@@ -1648,15 +1754,20 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
                     "a routed gate/up expert delta needs the routed indices, so the "
                     "router logits cannot select the experts inside the launch"
                 )
-            delta = (self._gate_up_dots(x, route, rows, decode=True), self.b_gu)
+            delta += (self._gate_up_dots(x, route, rows, decode=True), self.b_gu)
+        if self.dgu_sh:
+            # One projection, every row: the gate/up dot is a plain matmul of the
+            # unrotated input, laid out [gate dots | up dots] like the GU_DOT kernel.
+            delta += (x.reshape(rows, h).astype(mx.float32) @ self.a_shgu.T, self.b_shgu)
         return _decode_kernel(
             mode,
             self.code,
             self.shared_code,
-self.activation if fused else ("silu",),
+            self.activation if fused else ("silu",),
             small=self.rot_gu < 512,
             fused_act=fused,
             dgu=self.dgu,
+            dgu_sh=self.dgu_sh,
         )(
             inputs=[
                 self.v_gu,
@@ -1676,7 +1787,8 @@ self.activation if fused else ("silu",),
                 [("DR", self.drank), ("DGU_E", int(self.dgu_per_expert))]
                 if self.dgu
                 else []
-            ),
+            )
+            + ([("SDRGU", self.sdr_gu)] if self.dgu_sh else []),
             grid=((lead + rows * nsel * (n // 128) * (h // kr)) * 256, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * nsel * (h // kr) * n + rows * sh,)] + picks,
@@ -1878,7 +1990,13 @@ fused_act=self._gu_fused_act,
             output_dtypes=[mx.float16, mx.float32],
         )
         gemm_k = _gemm_kernel(
-            self.code, self.shared_code, self.nax, self.dgu, self.ddn, self.dsh
+            self.code,
+            self.shared_code,
+            self.nax,
+            self.dgu,
+            self.ddn,
+            self.dsh,
+            self.dgu_sh,
         )
         common = [
             ("W", codes.SPEC[self.code]["W"]),
@@ -1888,7 +2006,7 @@ fused_act=self._gu_fused_act,
             ("TOPK1", t1),
             ("BMT", bm),
         ]
-        any_delta = self.dgu or self.ddn or self.dsh
+        any_delta = self.dgu or self.ddn or self.dsh or self.dgu_sh
         if any_delta:
             common += [
                 ("HAS_DGU", int(self.dgu)),
@@ -1899,6 +2017,8 @@ fused_act=self._gu_fused_act,
                 ("DSH", int(self.dan_shared)),
                 ("SDR", max(self.sdr, 1)),
             ]
+        if self.dgu_sh:
+            common += [("HAS_SHGUDELTA", 1), ("SDRGU", self.sdr_gu)]
         delta = []
         if any_delta:
             stub = dgs = bgu = self._dot_stub
@@ -1906,6 +2026,8 @@ fused_act=self._gu_fused_act,
                 dgs = self._gate_up_dots(x, inds, m, decode=False)
                 bgu = self.b_gu
             delta = [dgs, bgu, stub, stub, stub, stub]
+            if self.dgu_sh:
+                delta += [x.astype(mx.float32) @ self.a_shgu.T, self.b_shgu]
         (gu,) = gemm_k(
             inputs=[
                 self.v_gu,
@@ -1970,6 +2092,8 @@ fused_act=self._gu_fused_act,
             dbsh = self.b_sh
         if any_delta:
             delta = [dgs, bgu, dot, dbdn, dots, dbsh]
+            if self.dgu_sh:
+                delta += [self._dot_stub, self._dot_stub]
         (contrib,) = gemm_k(
             inputs=[
                 self.v_dn,

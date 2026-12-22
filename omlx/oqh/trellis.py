@@ -339,6 +339,7 @@ def _expert_block(
     activation=("silu",),
     delta=None,
     shared_delta=None,
+    shared_gu_delta=None,
 ):
     gate_up, down = experts.gate_up_proj, experts.down_proj
     hidden = gate_up["tq_isign"].size * 32
@@ -357,6 +358,7 @@ def _expert_block(
             activation,
             delta=delta,
             shared_delta=shared_delta,
+            shared_gu_delta=shared_gu_delta,
         )
 
     cache = getattr(experts, "cache", None)
@@ -435,12 +437,18 @@ class TrellisMoE(nn.Module):
         return self._shared
 
     def kernels(self) -> moe.MoEBlock:
-        """The expert launcher, cached per delta pair."""
+        """The expert launcher, cached per delta set."""
         delta = expert_delta(self)
         shared_delta = proj_delta(self.shared_expert.down_proj)
+        shared_gu_delta = proj_delta(self.shared_expert.gate_up_proj)
         block = self._block
-        deltas = getattr(self, "_block_deltas", (None, None))
-        if block is None or deltas[0] is not delta or deltas[1] is not shared_delta:
+        deltas = getattr(self, "_block_deltas", (None, None, None))
+        if (
+            block is None
+            or deltas[0] is not delta
+            or deltas[1] is not shared_delta
+            or deltas[2] is not shared_gu_delta
+        ):
             block = _expert_block(
                 self.switch_mlp,
                 self.code,
@@ -449,9 +457,12 @@ class TrellisMoE(nn.Module):
                 self._shared_expert(),
                 delta=delta,
                 shared_delta=shared_delta,
+                shared_gu_delta=shared_gu_delta,
             )
             object.__setattr__(self, "_block", block)
-            object.__setattr__(self, "_block_deltas", (delta, shared_delta))
+            object.__setattr__(
+                self, "_block_deltas", (delta, shared_delta, shared_gu_delta)
+            )
         return block
 
     def _logits(self, x: mx.array) -> mx.array:
