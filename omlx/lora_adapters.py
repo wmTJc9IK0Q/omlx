@@ -443,7 +443,11 @@ def _language_model(model: nn.Module) -> nn.Module:
 
 
 def _decoder_layers(model: nn.Module) -> list[nn.Module]:
-    layers = getattr(_language_model(model), "layers", None)
+    parent = _language_model(model)
+    layers = getattr(parent, "layers", None)
+    if not isinstance(layers, (list, tuple)) or not layers:
+        # mistral_large5 keeps the decoder stack at language_model.model.layers.
+        layers = getattr(getattr(parent, "model", None), "layers", None)
     if not isinstance(layers, (list, tuple)) or not layers:
         raise AdapterError("this model does not expose its decoder layers")
     return list(layers)
