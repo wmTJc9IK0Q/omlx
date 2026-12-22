@@ -6643,6 +6643,29 @@ class LanguageModel(Qwen3_5LanguageModel):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
+    def mark_delta_readers(self):
+        """Mark the projections whose callers add a bound delta.
+
+        Qwen4's fused attention prologue and the oQh trellis MoE read a bound
+        delta at their call sites, so the adapter binds onto the bare
+        projection instead of wrapping it and breaking those fused paths.
+        """
+        for layer in self.layers:
+            attn = getattr(layer, "self_attn", None)
+            if attn is not None:
+                for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    proj = getattr(attn, name, None)
+                    if proj is not None:
+                        object.__setattr__(
+                            proj, "_omlx_proj_delta_reader", True
+                        )
+            shared = getattr(getattr(layer, "mlp", None), "shared_expert", None)
+            if shared is not None:
+                for name in ("gate_up_proj", "down_proj"):
+                    proj = getattr(shared, name, None)
+                    if proj is not None:
+                        object.__setattr__(proj, "_omlx_proj_delta_reader", True)
+
     def get_rope_index(
         self, input_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None
     ):

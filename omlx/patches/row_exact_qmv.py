@@ -29,6 +29,7 @@ from functools import cache
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..lora_deltas import proj_delta
 from . import live_rows
 from .moe_verify_gather import _GROUP_SIZES, _HEADER, qmv_fast_layout
 
@@ -589,6 +590,12 @@ def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
 
 
 def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
+    out = _exact_quantized_linear(linear, x)
+    delta = proj_delta(linear)
+    return out if delta is None else out + delta(x)
+
+
+def _exact_quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     """``linear(x)`` for ``x`` of shape [..., K], each row with one-row arithmetic.
 
     Layouts the kernel does not cover (non-affine modes, other bit widths or
@@ -738,7 +745,7 @@ def quantized_linears(linears, x: mx.array) -> tuple:
     if plan is None:
         return tuple(quantized_linear(linear, x) for linear in linears)
     outputs = plan.launch(linears, x.reshape(rows, x.shape[-1]))
-    return tuple(y.reshape(*lead, -1) for y in outputs)
+    return _linears_deltas(tuple(y.reshape(*lead, -1) for y in outputs), linears, x)
 
 
 def quantized_linears_tiled(
@@ -758,7 +765,7 @@ def quantized_linears_tiled(
     if plan is None:
         return None
     outputs = plan.launch(linears, x.reshape(rows, x.shape[-1]))
-    return tuple(y.reshape(*lead, -1) for y in outputs)
+    return _linears_deltas(tuple(y.reshape(*lead, -1) for y in outputs), linears, x)
 
 
 class OneRowQmv:
@@ -930,3 +937,28 @@ __all__ = [
     "rows_qmv",
     "unrolled_tile_ok",
 ]
+
+
+def _linears_deltas(outputs, linears, x):
+    return tuple(
+        y + delta(x) if (delta := proj_delta(p)) is not None else y
+        for y, p in zip(outputs, linears)
+    )
+
+
+def _patch_target_verify() -> None:
+    """Apply bound deltas in the speculative verify launcher too; it reads
+    weights directly and would verify draft rows without the adapter."""
+    from mlx_vlm.speculative.ops import linear as spec_linear
+
+    inner = spec_linear._target_verify_linear
+
+    def _verify_linear(linear, x):
+        out = inner(linear, x)
+        delta = proj_delta(linear)
+        return out if delta is None else out + delta(x)
+
+    spec_linear._target_verify_linear = _verify_linear
+
+
+_patch_target_verify()

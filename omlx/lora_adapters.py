@@ -37,7 +37,7 @@ from .lora_deltas import (
 )
 from .model_settings import is_qwen4_exp_model_type
 from .oqh import runtime as oqh_runtime
-from .oqh.trellis import TrellisExperts, TrellisLinear
+from .oqh.trellis import TrellisExperts, TrellisLinear, _Tensors
 from .patches.inkling2.model import Inkling2Attention
 
 CONFIG_FILE = "adapter_config.json"
@@ -721,7 +721,9 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list, list]:
         dtype = _activation_dtype(base)
         dims = _linear_dims(base) or (
             a.shape[1],
-            _probe_out_dims(base, a.shape[1], dtype),
+            b.shape[1]
+            if isinstance(base, _Tensors)
+            else _probe_out_dims(base, a.shape[1], dtype),
         )
         if sidecar:
             if segment == "q_proj":
@@ -779,7 +781,7 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         object.__setattr__(attn, "_omlx_lora_signature", signature)
     arrays = [(a, b) for _, _, _, a, b in sidecars]
     for layer, name, base, a, b, scale in plan:
-        if isinstance(base, TrellisLinear) and getattr(
+        if isinstance(base, (TrellisLinear, _Tensors, nn.QuantizedLinear)) and getattr(
             base, "_omlx_proj_delta_reader", False
         ):
             set_proj_delta(
