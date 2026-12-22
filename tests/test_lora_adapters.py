@@ -60,6 +60,19 @@ class _Model(nn.Module):
         return self.model.layers
 
 
+class _NestedLanguageModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = _Inner()
+
+
+class _NestedModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.language_model = _NestedLanguageModel()
+        self.set_dtype(mx.bfloat16)
+
+
 def _factors():
     mx.random.seed(0)
     return {
@@ -125,6 +138,17 @@ def test_adapter_adds_the_scaled_update(tmp_path, fmt):
     assert _rel(model.layers[0].mlp.down_proj(h), want_down) < 0.02
     # The SSD cache must not reuse KV computed without this adapter.
     assert numerics_revision_for_model(model).startswith("lora-")
+
+
+def test_adapter_applies_through_a_nested_language_model(tmp_path):
+    # mistral_large5 keeps the decoder stack at language_model.model.layers.
+    model = _NestedModel()
+    path = _write(tmp_path / "nested", "peft", _factors())
+
+    assert apply_adapter(model, path) == 2
+    layers = model.language_model.model.layers
+    assert isinstance(layers[1].self_attn.q_proj, LoRALinear)
+    assert isinstance(layers[0].mlp.down_proj, LoRALinear)
 
 
 def test_adapter_set_switches_adapters_and_leaves_out_a_refused_one(tmp_path):
