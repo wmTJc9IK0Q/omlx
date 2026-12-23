@@ -291,6 +291,66 @@ _WIDE_WRITE_SOURCE = """
     }
 """
 
+_WIDE_WRITE_READ_RMS_SOURCE = """
+    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    // Writes the residual streams and reads them with RMSNorm in one pass.
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = streams_shape[0];
+    const uint S = streams_shape[1];
+    const uint D = streams_shape[2];
+    if (row >= N) return;
+
+    threadgroup float w_sh[8];
+    threadgroup float ret_sh[8];
+    threadgroup float f_sh[8];
+    if (tid < S) {
+        const float mf = max_forget[0];
+        w_sh[tid] = 2.0f / (1.0f + exp(-write_logit[tid]));
+        ret_sh[tid] = 1.0f - mf / (1.0f + exp(retention_logit[tid]));
+        f_sh[tid] = float(T_IO(1.0f / (1.0f + exp(-read_logit[tid]))));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_buf[16];
+    float sum_sq = 0.0f;
+    uint k = 0;
+    const uint base = row * S * D;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        const float u = float(update[row * D + col]);
+        float mix = 0.0f;
+        for (uint s = 0; s < S; ++s) {
+            const float x = float(streams[base + s * D + col]);
+            const T_IO value = T_IO(fma(u, w_sh[s], x * ret_sh[s]));
+            written[base + s * D + col] = value;
+            mix = fma(f_sh[s], float(value), mix);
+        }
+        const float m_cast = T_IO(mix);
+        m_buf[k] = m_cast;
+        sum_sq = fma(m_cast, m_cast, sum_sq);
+    }
+
+    threadgroup float sg_sums[8];
+    float sg_sum = simd_sum(sum_sq);
+    if ((tid & 31) == 0) {
+        sg_sums[tid >> 5] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = (tid < 8) ? sg_sums[tid] : 0.0f;
+    total = simd_sum(total);
+    if (tid == 0) {
+        sg_sums[0] = rsqrt(total / float(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        out[row * D + col] = T_IO(m_buf[k] * inv_rms * float(weight[col]));
+    }
+"""
+
 _INDEXER_SCORES_D128_SOURCE = """
     // Fused NoPE DSA indexer score kernel for H heads of D=128 (decode, MTP verify & non-NAX).
     // Grid: (32, ceil(kv_len / 16), B * L), threadgroup: (32, 1, 1).
@@ -551,6 +611,69 @@ def wide_write(
         output_dtypes=[streams.dtype],
     )
     return out.reshape(orig_shape)
+
+
+def wide_write_read_rms_norm(
+    streams: mx.array,
+    update: mx.array,
+    write_logit: mx.array,
+    retention_logit: mx.array,
+    max_forget: float,
+    read_logit: mx.array,
+    weight: mx.array,
+    eps: float,
+) -> tuple[mx.array, mx.array]:
+    """Fuse a wide-residual write with the following read and RMSNorm."""
+    orig_shape = streams.shape
+    num_rows = orig_shape[0] * orig_shape[1]
+    num_streams, hidden = orig_shape[2], orig_shape[3]
+    if (
+        mx.default_device() != mx.gpu
+        or num_streams > 8
+        or hidden > 4096
+        or num_rows == 0
+    ):
+        written = wide_write(
+            streams, update, write_logit, retention_logit, max_forget
+        )
+        return written, wide_read_rms_norm(written, read_logit, weight, eps)
+
+    kernel = _get_kernel(
+        "ml5_wide_write_read_rms_1p",
+        [
+            "streams",
+            "update",
+            "write_logit",
+            "retention_logit",
+            "max_forget",
+            "read_logit",
+            "weight",
+            "eps",
+        ],
+        ["written", "out"],
+        _WIDE_WRITE_READ_RMS_SOURCE,
+    )
+    flat_s = mx.contiguous(streams.reshape(num_rows, num_streams, hidden))
+    flat_u = mx.contiguous(update.reshape(num_rows, hidden))
+    written, out = kernel(
+        inputs=[
+            flat_s,
+            flat_u,
+            mx.contiguous(write_logit.astype(mx.float32)),
+            mx.contiguous(retention_logit.astype(mx.float32)),
+            mx.array([max_forget], dtype=mx.float32),
+            mx.contiguous(read_logit.astype(mx.float32)),
+            mx.contiguous(weight),
+            mx.array([eps], dtype=mx.float32),
+        ],
+        template=[("T_IO", streams.dtype)],
+        grid=(256, num_rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_rows, num_streams, hidden), (num_rows, hidden)],
+        output_dtypes=[streams.dtype, streams.dtype],
+    )
+    out_shape = (orig_shape[0], orig_shape[1], hidden)
+    return written.reshape(orig_shape), out.reshape(out_shape)
 
 
 def rms_norm_gated_64(

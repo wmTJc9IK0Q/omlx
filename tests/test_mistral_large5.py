@@ -287,6 +287,40 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
         assert sorted(picked[0, row].tolist()) == sorted(expected[0, row].tolist())
 
 
+@needs_metal
+def test_wide_write_read_fusion_matches_separate_kernels() -> None:
+    from omlx.patches.mistral_large5.kernels import wide_write_read_rms_norm
+
+    mx.random.seed(101)
+    streams = mx.random.normal((2, 3, 3, 128)).astype(mx.bfloat16)
+    update = mx.random.normal((2, 3, 128)).astype(mx.bfloat16)
+    write_logit = mx.random.normal((3,))
+    retention_logit = mx.random.normal((3,))
+    read_logit = mx.random.normal((3,))
+    weight = mx.random.normal((128,)).astype(mx.bfloat16)
+    expected_streams = wide_write(streams, update, write_logit, retention_logit, 0.1)
+    expected_read = wide_read_rms_norm(expected_streams, read_logit, weight, 1e-5)
+    got_streams, got_read = wide_write_read_rms_norm(
+        streams,
+        update,
+        write_logit,
+        retention_logit,
+        0.1,
+        read_logit,
+        weight,
+        1e-5,
+    )
+    mx.eval(expected_streams, expected_read, got_streams, got_read)
+    assert got_streams.shape == expected_streams.shape
+    assert got_read.shape == expected_read.shape
+    assert mx.allclose(
+        got_streams.astype(mx.float32), expected_streams.astype(mx.float32), rtol=2e-2, atol=2e-2
+    ).item()
+    assert mx.allclose(
+        got_read.astype(mx.float32), expected_read.astype(mx.float32), rtol=2e-2, atol=2e-2
+    ).item()
+
+
 def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     mx.random.seed(123)
     lm = Model(_tiny_config(index_topk=4)).language_model
